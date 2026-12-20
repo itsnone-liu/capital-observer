@@ -59,6 +59,17 @@ def sse_dates_since(start: str, end: str) -> list[str]:
     return out
 
 
+def _recent_weekdays(n: int) -> list[str]:
+    """最近 n 个工作日（含今天；倒序→升序），用于迟发布源的窗口回看。"""
+    out = []
+    d = dt.date.today()
+    while len(out) < n:
+        if d.weekday() < 5:
+            out.append(d.strftime("%Y%m%d"))
+        d -= dt.timedelta(days=1)
+    return sorted(out)
+
+
 def build_jobs() -> list[dict]:
     """Job registry: schedules follow each source's actual publication time (Asia/Shanghai)."""
     etf_codes = [s[-6:] for s in ETF_FIRST]
@@ -74,8 +85,14 @@ def build_jobs() -> list[dict]:
         # margin: SSE publishes T-day summary ~17:00; SZSE per-day API same evening
         {"name": "margin.sse_daily", "cron": "10 18 * * MON-FRI",
          "factory": SSEMarginSummaryAdapter},
+        # 2026-12-20: 深交所汇总实际发布比 SSE 晚 1-3 天（12-18 的到 12-20 仍未出）。
+        # 原来只查 today ⇒ 11 月以来几乎每天写 0 行却记 succeeded，事实停在 2026-09-09。
+        # 改为回看最近 5 个工作日（每 github日只会写尚未落库的日期，重复抓是幂等）。
         {"name": "margin.szse_daily", "cron": "20 18 * * MON-FRI",
-         "factory": lambda: SZSEMarginSummaryAdapter(dates=[dt.date.today().strftime("%Y%m%d")])},
+         "factory": lambda: SZSEMarginSummaryAdapter(dates=_recent_weekdays(5))},
+        # 独立的一条：T+2 才发布的深市汇总在每日 23:40 再补一次最近 6 个工作日
+        {"name": "margin.szse_late", "cron": "40 23 * * MON-FRI",
+         "factory": lambda: SZSEMarginSummaryAdapter(dates=_recent_weekdays(6))},
         # ETF: bars at close, NAV published T evening (~20:00)
         {"name": "etf.bars_daily", "cron": "50 17 * * MON-FRI",
          "factory": lambda: ETFBarsSinaAdapter(symbols=ETF_FIRST, start="20230801")},
