@@ -32,6 +32,33 @@ def today_key(name: str) -> str:
     return f"{name}:{dt.date.today().isoformat()}"
 
 
+def _sse_share_recent() -> "SSEETFShareAdapter":
+    """SSE 官方日度份额：只补最近 5 个工作日（真实数据在库里最新日期由 adapter 自己判断）。"""
+    from ingestion.adapters.etf_share import SSEETFShareAdapter
+    end = dt.date.today().strftime("%Y%m%d")
+    start = (dt.date.today() - dt.timedelta(days=7)).strftime("%Y%m%d")
+    return SSEETFShareAdapter(dates=sse_dates_since(start, end))
+
+
+def _szse_share_recent() -> "SZSEETFShareAdapter":
+    """SZSE 官方日度份额区间（最近 7 天；源不发布则空，不报错）。"""
+    from ingestion.adapters.etf_share import SZSEETFShareAdapter
+    end = dt.date.today()
+    start = end - dt.timedelta(days=7)
+    return SZSEETFShareAdapter(start.strftime("%Y%m%d"), end.strftime("%Y%m%d"))
+
+
+def sse_dates_since(start: str, end: str) -> list[str]:
+    s = dt.date.fromisoformat(f"{start[:4]}-{start[4:6]}-{start[6:]}")
+    e = dt.date.fromisoformat(f"{end[:4]}-{end[4:6]}-{end[6:]}")
+    out = []
+    while s <= e:
+        if s.weekday() < 5:
+            out.append(s.strftime("%Y%m%d"))
+        s += dt.timedelta(days=1)
+    return out
+
+
 def build_jobs() -> list[dict]:
     """Job registry: schedules follow each source's actual publication time (Asia/Shanghai)."""
     etf_codes = [s[-6:] for s in ETF_FIRST]
@@ -57,6 +84,13 @@ def build_jobs() -> list[dict]:
         # quarterly disclosures: fund share change + industry alloc (quarter ends +15d)
         {"name": "etf.share_quarterly", "cron": "0 7 15 1,4,7,10",
          "factory": lambda: ETFShareChangeAdapter(codes=etf_codes)},
+        # 2026-12-20: ETF 官方日度份额（交易所直连）以前只在 scripts/refresh.py（手动刷新）
+        # 里抓 ⇒ 无人刷新时 context 的 ETF 净创设事实停在 11-20 一个月，仍被标 fresh。
+        # 这里加进每日调度；失败只记 failed，不会让 scheduler 抛错（run_all_once 捕获）。
+        {"name": "etf.share_daily_sse", "cron": "35 21 * * MON-FRI",
+         "factory": lambda: _sse_share_recent()},
+        {"name": "etf.share_daily_szse", "cron": "50 21 * * MON-FRI",
+         "factory": lambda: _szse_share_recent()},
         {"name": "fund.nav_daily", "cron": "45 20 * * MON-FRI",
          "factory": lambda: FundNavAdapter(codes=fund_codes)},
         # CSI weights: monthly snapshot (month-end +1d)
