@@ -205,17 +205,25 @@ def main(skip_history=False):
         log(f"cache skipped (age {cache_age}d < 3d; --full to force)")
 
     # 6. reload API
-    # 2026-11-23: bind to the Tailscale IP only (public 8120 was exposed, item closed).
-    # Override with CAPOBS_HOST=0.0.0.0 if a public bind is ever needed again.
-    host = os.environ.get("CAPOBS_HOST", "100.94.254.42")
-    sh("fuser -k 8120/tcp 2>/dev/null", 30)
-    time.sleep(1)
-    sh(f"cd {ROOT} && nohup {sys.executable} -m uvicorn api.app:app "
-       f"--host {host} --port 8120 > /tmp/capobs_api.log 2>&1 &", 10)
+    # 2026-12-20: 改为优先用 systemd 单元（capital-observer-api），它绑 127.0.0.1
+    # ——本机 decide / 决策栈默认访问 http://127.0.0.1:8120（2026-11-23 改成只绑
+    # tailnet IP 后，本机 decide 的 auto context 一直 unreachable）。tailnet 由
+    # nginx 100.94.254.42:8120 反代；公网仍不暴露。旧的无单元 nohup 路径保留为
+    # 兜底（systemctl 不可用时）。
+    unit = "capital-observer-api"
+    if Path(f"/etc/systemd/system/{unit}.service").exists():
+        sh(f"systemctl restart {unit}.service", 60)
+        host = "127.0.0.1"
+    else:
+        host = os.environ.get("CAPOBS_HOST", "100.94.254.42")
+        sh("fuser -k 8120/tcp 2>/dev/null", 30)
+        time.sleep(1)
+        sh(f"cd {ROOT} && nohup {sys.executable} -m uvicorn api.app:app "
+           f"--host {host} --port 8120 > /tmp/capobs_api.log 2>&1 &", 10)
     time.sleep(4)
     rc = sh("curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8120/api/v1/sectors/panels?top=5", 60)
     log(f"panels endpoint rc={rc}")
-    log(f"refresh done -> http://{host}:8120/dashboard/")
+    log(f"refresh done -> http://100.94.254.42:8120/dashboard/")
 
 
 if __name__ == "__main__":
