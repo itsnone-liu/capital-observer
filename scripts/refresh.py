@@ -158,20 +158,30 @@ def main(skip_history=False):
         for arg in sys.argv:
             if arg.startswith("--etf-backfill="):
                 backfill = max(1, int(arg.split("=", 1)[1]))
-        have = [d for d in (last.get("sse.etf_share"), last.get("szse.etf_share")) if d]
-        anchor = min(have) if have else \
-            (dt.date.today() - dt.timedelta(days=backfill)).isoformat()
-        next_day = (dt.date.fromisoformat(anchor) + dt.timedelta(days=1)).isoformat()
-        want = trading_days_since(next_day, today)
+        # 2026-12-20: 两个源各有自己的最新日期；用 min() 会把已停更的 szse
+        # （2026-09-15）当锚点，导致每次刷新都从 9 月重拉 SSE（数千行）并反复
+        # 触发已失效的 SZSE 全段请求。改为各源各自增量；无历史时用 backfill。
+        def _anchor(src: str) -> str:
+            d = last.get(src)
+            return d if d else (dt.date.today() - dt.timedelta(days=backfill)).isoformat()
+
+        sse_next = (dt.date.fromisoformat(_anchor("sse.etf_share"))
+                    + dt.timedelta(days=1)).isoformat()
+        szse_next = (dt.date.fromisoformat(_anchor("szse.etf_share"))
+                     + dt.timedelta(days=1)).isoformat()
+        want = trading_days_since(sse_next, today)
         if want:
             st = runner.run(SSEETFShareAdapter(dates=want),
                             job_key=f"etf_share_sse:{want[-1]}:{len(want)}")
             log(f"etf sse: {st.get('status')} ok={st.get('ok')} days={len(want)}")
-            st = runner.run(SZSEETFShareAdapter(anchor, today),
+        else:
+            log("etf sse: already current")
+        if szse_next <= today.isoformat():
+            st = runner.run(SZSEETFShareAdapter(szse_next, today),
                             job_key=f"etf_share_szse:{today.replace('-', '')}")
             log(f"etf szse: {st.get('status')} ok={st.get('ok')}")
         else:
-            log("etf shares: already current")
+            log("etf szse: already current")
 
     # 4. TDX dailies
     rc = sh(f"{sys.executable} {ROOT}/ingestion/ingest_tdx880.py")
@@ -195,14 +205,17 @@ def main(skip_history=False):
         log(f"cache skipped (age {cache_age}d < 3d; --full to force)")
 
     # 6. reload API
+    # 2026-11-23: bind to the Tailscale IP only (public 8120 was exposed, item closed).
+    # Override with CAPOBS_HOST=0.0.0.0 if a public bind is ever needed again.
+    host = os.environ.get("CAPOBS_HOST", "100.94.254.42")
     sh("fuser -k 8120/tcp 2>/dev/null", 30)
     time.sleep(1)
     sh(f"cd {ROOT} && nohup {sys.executable} -m uvicorn api.app:app "
-       "--host 0.0.0.0 --port 8120 > /tmp/capobs_api.log 2>&1 &", 10)
+       f"--host {host} --port 8120 > /tmp/capobs_api.log 2>&1 &", 10)
     time.sleep(4)
     rc = sh("curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8120/api/v1/sectors/panels?top=5", 60)
     log(f"panels endpoint rc={rc}")
-    log("refresh done -> http://154.64.231.1:8120/dashboard/")
+    log(f"refresh done -> http://{host}:8120/dashboard/")
 
 
 if __name__ == "__main__":

@@ -541,6 +541,21 @@ def get_context(code: str | None = Query(None, description="股票代码（展�
     channels: dict[str, dict] = {}
     limitations: list[str] = []
 
+    def _age_status(obs_date: str | None) -> str:
+        """2026-12-20: 新鲜度按 observation_date 与 cutoff 的实际日差计算。
+
+        之前三个通道都硬编码 status='fresh'：ETF 份额事实停在 2026-11-20、
+        159915 的 SZSE 份额停在 2026-09-15 时，context 仍把三个月前的 Δ 当作
+        “当日净创设”并给出 bias=inflow。stale 事实不得进入方向判断（unknown≠neutral）。
+        """
+        if not obs_date:
+            return "unknown"
+        try:
+            d = dt.date.fromisoformat(str(obs_date)[:10])
+        except ValueError:
+            return "unknown"
+        return "fresh" if (cutoff.date() - d).days <= 5 else "stale"
+
     # ---- 市场层 1：宽基 ETF 净创设价值 Σ(Δshares×NAV) ----
     broad = ("510300", "510500", "159915", "588000")
     srows = conn.execute(
@@ -598,16 +613,35 @@ def get_context(code: str | None = Query(None, description="股票代码（展�
                         "delta_shares": round(delta_shares, 0),
                         "nav_used": round(nav_used, 4), "nav_source": nav_src,
                         "net_creation_value_yuan": round(value, 0)})
+    # 2026-12-20: 不能把过期源的 Δ份额 混进“当日”净创设。
+    # 实测：szse.etf_share 停在 2026-09-15（源端已停更），其 159915 的 3 个月前的
+    # +5.27 亿份被当成“今日 Δ”加进净创设（+17 亿元），channel 仍标 fresh。
+    # 修：只汇总与最新日期同日（同日口径）的源；过期源单列 stale_sources，
+    # 不计入 net_creation_value / direction，并写 limitations。
     etf_dir = None
     if per_etf:
-        etf_dir = "inflow" if net_creation_value > 0 else ("outflow" if net_creation_value < 0 else "flat")
+        newest = max(x["date"] for x in per_etf)
+        current = [x for x in per_etf if x["date"] == newest]
+        stale_sources = [{"code": x["code"], "source": x["source"], "date": x["date"]}
+                         for x in per_etf if x["date"] != newest]
+        net_creation_value = sum(x["net_creation_value_yuan"] for x in current)
+        etf_status = _age_status(newest)
+        if etf_status == "fresh":
+            etf_dir = "inflow" if net_creation_value > 0 else ("outflow" if net_creation_value < 0 else "flat")
+        else:
+            limitations.append(f"broad_etf_creation:stale:{newest}")
+        for s in stale_sources:
+            limitations.append(f"broad_etf_creation:stale_source:{s['source']}:{s['code']}@{s['date']}")
         channels["market:broad_etf_creation"] = {
-            "evidence_type": "fact", "observation_date": _iso(max(latest_dates)),
+            "evidence_type": "fact", "observation_date": newest,
             "available_at": max(x[2] for items in per.values() for x in items if x[2]),
-            "status": "fresh",
-            "direction": etf_dir, "net_creation_value_yuan": round(net_creation_value, 0),
-            "per_etf": per_etf,
-            "note": "净创设/赎回价值=Σ(Δ份额×NAV)，T-1官方份额事实，同源差分；"
+            "status": etf_status,
+            "direction": etf_dir if etf_dir is not None else "unknown",
+            "net_creation_value_yuan": round(net_creation_value, 0),
+            "per_etf": current,
+            "stale_sources": stale_sources,
+            "note": "净创设/赎回价值=Σ(Δ份额×NAV)，只汇总同日可用源；过期源单列 stale_sources，"
+                    "不计入方向；stale 事实不进入 bias（unknown≠neutral）；"
                     "实物申赎口径，不等于二级现金买股金额",
         }
     else:
@@ -628,11 +662,16 @@ def get_context(code: str | None = Query(None, description="股票代码（展�
         if len(mrows) >= 6 and mrows[0][2]:
             delta5 = float(mrows[0][1]) - float(mrows[5][1])
             mdir = "inflow" if delta5 > 0 else "outflow"
-            margin_dirs[mkt] = mdir
+            mstatus = _age_status(_iso(str(mrows[0][0])))
+            if mstatus == "fresh":
+                margin_dirs[mkt] = mdir
+            else:
+                limitations.append(f"{ch_name}:stale:{_iso(str(mrows[0][0]))}")
             channels[ch_name] = {
                 "evidence_type": "fact", "observation_date": _iso(str(mrows[0][0])),
-                "available_at": mrows[0][2], "status": "fresh",
-                "direction": mdir, "delta5_yuan": delta5,
+                "available_at": mrows[0][2], "status": mstatus,
+                "direction": mdir if mstatus == "fresh" else "unknown",
+                "delta5_yuan": delta5,
             }
         else:
             limitations.append(f"{ch_name}:insufficient")
@@ -661,12 +700,17 @@ def get_context(code: str | None = Query(None, description="股票代码（展�
             .order_by(FactObservation.effective_at.desc()).limit(10)).all()
         if rows and rows[0][2]:
             cum5 = sum(v for _, v, _ in rows[:5])
-            board_flow_dir = "inflow" if cum5 > 0 else ("outflow" if cum5 < 0 else "flat")
+            bstatus = _age_status(_iso(str(rows[0][0])))
+            board_flow_dir = ("inflow" if cum5 > 0 else ("outflow" if cum5 < 0 else "flat")
+                              ) if bstatus == "fresh" else None
             channels["sector:em_board_flow"] = {
                 "evidence_type": "proxy", "observation_date": _iso(str(rows[0][0])),
-                "available_at": rows[0][2], "status": "fresh",
-                "direction": board_flow_dir, "cum5_net": round(cum5, 0),
+                "available_at": rows[0][2], "status": bstatus,
+                "direction": board_flow_dir if board_flow_dir is not None else "unknown",
+                "cum5_net": round(cum5, 0),
             }
+            if bstatus != "fresh":
+                limitations.append(f"sector:em_board_flow:stale:{_iso(str(rows[0][0]))}")
         else:
             limitations.append("sector:em_board_flow:no_data_for_board")
     else:
