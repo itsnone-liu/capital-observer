@@ -22,6 +22,7 @@ from ingestion.adapters.fund_data import (FundIndustryAllocAdapter,  # noqa: E40
                                           FundNavAdapter)
 from ingestion.adapters.margin import (SSEMarginSummaryAdapter,  # noqa: E402
                                        SZSEMarginSummaryAdapter)
+from ingestion.adapters.ths_flow import THSIndustryFlowAdapter  # noqa: E402
 from ingestion.adapters.sina_index import SinaIndexBarsAdapter  # noqa: E402
 from ingestion.adapters.sw_industry import SWIndustryBarsAdapter, SWIndustryListAdapter  # noqa: E402
 from ingestion.base import JobRunner  # noqa: E402
@@ -110,6 +111,10 @@ def build_jobs() -> list[dict]:
          "factory": lambda: _szse_share_recent()},
         {"name": "fund.nav_daily", "cron": "45 20 * * MON-FRI",
          "factory": lambda: FundNavAdapter(codes=fund_codes)},
+        # 2026-12-21: 东财 push2* 持续 502，同花顺行业资金流直连可用（fill-only 互补，
+        # 独立 subject_key ths:{行业}，不与东财 BK 混用）；收盘后才允许写（adapter 内 guard）。
+        {"name": "ths.fund_flow_industry", "cron": "50 20 * * MON-FRI",
+         "factory": THSIndustryFlowAdapter},
         # CSI weights: monthly snapshot (month-end +1d)
         {"name": "csi.weights_monthly", "cron": "0 8 2 * *",
          "factory": lambda: __import__("ingestion.adapters.etf", fromlist=["CSIWeightAdapter"])
