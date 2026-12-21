@@ -26,6 +26,33 @@ UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chr
 REFERER = "https://quote.eastmoney.com/"
 
 
+def _get_jina(url: str, params: dict) -> dict | None:
+    """最后兜底：直连/代理都 502 时，走 r.jina.ai 读代理（2026-12-21 实测可用）。
+
+    只做 JSON 提取；拿不到就返回 None（调用方继续抛原有的 RuntimeError）。
+    不改变默认路径：_get 先按原样直连 tries 次，全失败才试 jina。
+    """
+    import re
+    try:
+        r = requests.get("https://r.jina.ai/" + url, params=params, timeout=(10, 60),
+                         headers={"User-Agent": "Mozilla/5.0"})
+    except requests.RequestException:
+        return None
+    if r.status_code != 200 or not r.text:
+        return None
+    m = re.search(r"\{\s*\"rc\"\s*:.*\}\s*$", r.text.strip(), re.S)
+    body = m.group(0) if m else None
+    if body is None:
+        i = r.text.find("{\"rc\"")
+        if i < 0:
+            return None
+        body = r.text[i:]
+    try:
+        return json.loads(body)
+    except ValueError:
+        return None
+
+
 def _get(url: str, params: dict, tries: int = 3) -> dict:
     last = None
     for i in range(tries):
@@ -37,6 +64,13 @@ def _get(url: str, params: dict, tries: int = 3) -> dict:
         except requests.RequestException as e:  # noqa: BLE001
             last = e
         time.sleep(1.5 * (i + 1))
+    # 2026-12-21: 东财 push2* 对多个出口持续 502；jina 读代理能取到同一 payload，
+    # 但它自己也时通时 502（实测 200/200/422 混合）→ 最多 4 次、间隔 5s。
+    for _ in range(4):
+        js = _get_jina(url, params)
+        if isinstance(js, dict) and js.get("data") is not None:
+            return js
+        time.sleep(5)
     raise RuntimeError(f"EM flow fetch failed after {tries}: {last}")
 
 
